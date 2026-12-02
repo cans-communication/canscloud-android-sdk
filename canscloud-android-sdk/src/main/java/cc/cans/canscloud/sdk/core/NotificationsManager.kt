@@ -49,11 +49,34 @@ class NotificationsManager(private val context: Context) {
     var service: CoreService? = null
     lateinit var callState: CallState
 
+    /** A call is live and the service really holds MICROPHONE right now (read from the system). */
+    fun hasActiveCallForeground(): Boolean {
+        val coreService = service ?: return false
+        return cansCenter().core.callsNb > 0 && Compatibility.serviceHoldsMicrophone(coreService)
+    }
+
+    // Adds `FOREGROUND_SERVICE_TYPE_MICROPHONE` to active call foreground services following user actions (dialing, answering) or activity resumption during calls, preventing Android 14+ background microphone silences. Refused attempts (e.g., background notification/headset answers) defer acquisition until the next activity resume.
+    fun startActiveCallForeground() {
+        if (cansCenter().core.callsNb == 0) return
+        val coreService = service
+        if (coreService == null) {
+            Log.w("[Notifications Manager] No CoreService yet, can't add MICROPHONE to the call foreground service")
+            return
+        }
+        if (Compatibility.serviceHoldsMicrophone(coreService)) return
+        val applied = coreService.startActiveCallForeground()
+        Log.i("[Notifications Manager] Call foreground service with MICROPHONE applied=[$applied]")
+    }
+
     /* Service related */
 
     fun startForeground() {
         val serviceChannel = cansCenter().context.getString(R.string.notification_channel_service_id)
-        if (Compatibility.getChannelImportance(notificationManager, serviceChannel) == NotificationManagerCompat.IMPORTANCE_NONE) {
+        if (Compatibility.getChannelImportance(
+                notificationManager,
+                serviceChannel
+            ) == NotificationManagerCompat.IMPORTANCE_NONE
+        ) {
             Log.w("[Notifications Manager] Service channel is disabled!")
             return
         }
@@ -94,6 +117,7 @@ class NotificationsManager(private val context: Context) {
                     )
                 }
             }
+
             cansCenter().core.callsNb > 0 -> {
                 // When this method will be called, we won't have any notification yet
                 val call = cansCenter().core.currentCall ?: cansCenter().core.calls[0]
@@ -159,16 +183,8 @@ class NotificationsManager(private val context: Context) {
             "[Notifications Manager] Starting service as foreground [$currentForegroundServiceNotificationId]",
         )
 
-        val core = cansCenter().core
-        val isActiveCall = if (core.callsNb > 0) {
-            val currentCall = core.currentCall ?: core.calls.first()
-            when (currentCall.state) {
-                Call.State.IncomingReceived, Call.State.IncomingEarlyMedia, Call.State.OutgoingInit, Call.State.OutgoingProgress, Call.State.OutgoingRinging -> false
-                else -> true
-            }
-        } else {
-            false
-        }
+        // Preserves call foreground types across all call states (including ringing), preventing fallback to the `DATA_SYNC`-only "no call" mask. Retains existing types if MICROPHONE requests are refused.
+        val isActiveCall = cansCenter().core.callsNb > 0
 
         Compatibility.startDataSyncForegroundService(
             coreService,
@@ -197,11 +213,12 @@ class NotificationsManager(private val context: Context) {
             "[Notifications Manager] Starting service as foreground [$currentForegroundServiceNotificationId]",
         )
 
+        // During a call keep the call types; the "no call" mask (DATA_SYNC only) would replace them.
         Compatibility.startDataSyncForegroundService(
             coreService,
             currentForegroundServiceNotificationId,
             notification,
-            false,
+            cansCenter().core.callsNb > 0,
         )
     }
 
@@ -244,6 +261,12 @@ class NotificationsManager(private val context: Context) {
     }
 
     fun stopForegroundNotificationIfPossible() {
+        if (cansCenter().core.callsNb > 0) {
+            // e.g. the post-boot/push delayed check firing while a call is up: stopping would
+            // drop MICROPHONE and the far end would hear silence once the screen goes off.
+            Log.i("[Notifications Manager] Call in progress, keeping the foreground service")
+            return
+        }
         if (service != null && currentForegroundServiceNotificationId == SERVICE_NOTIF_ID && !cansCenter().corePreferences.keepServiceAlive) {
             Log.i("[Notifications Manager] Stopping auto-started service notification [$currentForegroundServiceNotificationId]")
             stopForegroundNotification()

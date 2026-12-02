@@ -99,6 +99,65 @@ class Api34Compatibility {
             }
         }
 
+        // Re-types the running call service with `MICROPHONE` (and `CAMERA` if granted) to prevent Android 14+ background recording silences ("App op 27 missing"). Must be invoked from a user action while visible; returns true if `MICROPHONE` is acquired.
+        fun startActiveCallForegroundService(
+            service: Service,
+            notifId: Int,
+            notif: Notification,
+        ): Boolean {
+            val permissions = PermissionHelper.singletonHolder().get()
+            // Keep whatever the service already holds (e.g. CAMERA on a video call): the
+            // camera-less retry below must not drop a type, only fail to add one.
+            val held = service.foregroundServiceType.takeIf { it > 0 } ?: 0
+            var mask = ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or held
+            if (permissions.hasRecordAudioPermission()) {
+                mask = mask or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else {
+                Log.w("[Api34 Compatibility] RECORD_AUDIO not granted, call service can't hold FOREGROUND_SERVICE_TYPE_MICROPHONE")
+            }
+            val maskWithCamera = if (permissions.hasCameraPermission()) {
+                mask or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            } else {
+                mask
+            }
+            if (!tryStartForeground(service, notifId, notif, maskWithCamera) && maskWithCamera != mask) {
+                // CAMERA is refused on its own in some states; keep the microphone at least.
+                Log.w("[Api34 Compatibility] Retrying call service foreground without FOREGROUND_SERVICE_TYPE_CAMERA")
+                tryStartForeground(service, notifId, notif, mask)
+            }
+            // Success means MICROPHONE is actually held, so a caller retries later (e.g. after
+            // RECORD_AUDIO is granted mid-call) instead of treating a PHONE_CALL-only typing as done.
+            return (service.foregroundServiceType and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) != 0
+        }
+
+        private fun tryStartForeground(
+            service: Service,
+            notifId: Int,
+            notif: Notification,
+            mask: Int,
+        ): Boolean {
+            return try {
+                service.startForeground(notifId, notif, mask)
+                Log.i(
+                    "[Api34 Compatibility] Call service foreground types requested [0x${Integer.toHexString(mask)}], now [0x${
+                        Integer.toHexString(
+                            service.foregroundServiceType
+                        )
+                    }]",
+                )
+                true
+            } catch (fssnae: ForegroundServiceStartNotAllowedException) {
+                Log.e("[Api34 Compatibility] Can't type call service [0x${Integer.toHexString(mask)}]! $fssnae")
+                false
+            } catch (se: SecurityException) {
+                Log.e("[Api34 Compatibility] Can't type call service [0x${Integer.toHexString(mask)}]! $se")
+                false
+            } catch (e: Exception) {
+                Log.e("[Api34 Compatibility] Can't type call service [0x${Integer.toHexString(mask)}]! $e")
+                false
+            }
+        }
+
         fun startDataSyncForegroundService(
             service: Service,
             notifId: Int,
@@ -106,10 +165,13 @@ class Api34Compatibility {
             isCallActive: Boolean,
         ) {
             val mask = if (isCallActive) {
+                // No DATA_SYNC during a call: PHONE_CALL already covers it, and a host may strip
+                // dataSync from its merged manifest (CANSCall does), which makes any mask that
+                // contains it throw and leaves the service without MICROPHONE.
                 Log.i(
-                    "[Api34 Compatibility] Trying to start service as foreground using at least FOREGROUND_SERVICE_TYPE_PHONE_CALL or FOREGROUND_SERVICE_TYPE_DATA_SYNC",
+                    "[Api34 Compatibility] Trying to start service as foreground using at least FOREGROUND_SERVICE_TYPE_PHONE_CALL",
                 )
-                var computeMask = ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                var computeMask = ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
                 if (PermissionHelper.singletonHolder().get().hasCameraPermission()) {
                     Log.i(
                         "[Api34 Compatibility] CAMERA permission has been granted, adding FOREGROUND_SERVICE_TYPE_CAMERA",

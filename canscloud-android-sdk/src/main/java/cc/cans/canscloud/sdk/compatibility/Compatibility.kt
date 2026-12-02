@@ -217,6 +217,34 @@ class Compatibility {
             }
         }
 
+        /** See [Api34Compatibility.startActiveCallForegroundService]. True once MICROPHONE is held. */
+        fun startActiveCallForegroundService(
+            service: Service,
+            notifId: Int,
+            notif: Notification,
+        ): Boolean {
+            if (Version.sdkAboveOrEqual(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)) {
+                return Api34Compatibility.startActiveCallForegroundService(service, notifId, notif)
+            }
+            // Below 34 no type argument means every type in the manifest, MICROPHONE included.
+            // The helper swallows a refusal, so report what the service actually holds.
+            startForegroundService(service, notifId, notif)
+            return serviceHoldsMicrophone(service)
+        }
+
+        /**
+         * Whether the service's current foreground types include MICROPHONE — read from the
+         * system each time, so it can't go stale when the service is re-typed, stopped or
+         * recreated. Below API 30 there is no microphone type and no background restriction.
+         */
+        fun serviceHoldsMicrophone(service: Service): Boolean {
+            return if (Version.sdkAboveOrEqual(Build.VERSION_CODES.R)) {
+                Api30Compatibility.serviceHoldsMicrophone(service)
+            } else {
+                true
+            }
+        }
+
         fun startDataSyncForegroundService(
             service: Service,
             notifId: Int,

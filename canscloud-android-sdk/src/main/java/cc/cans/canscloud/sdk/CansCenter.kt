@@ -3,6 +3,7 @@ package cc.cans.canscloud.sdk
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.bluetooth.BluetoothAdapter
@@ -11,6 +12,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.os.Build
+import android.os.Bundle
 import android.os.Vibrator
 import android.util.Base64
 import android.util.Log
@@ -205,6 +207,7 @@ class CansCenter : Cans {
                     RegistrationState.Cleared -> RegisterState.CLEARED
                     RegistrationState.Progress,
                     RegistrationState.Refreshing -> RegisterState.PROGRESS
+
                     else -> RegisterState.FAIL
                 }
             }
@@ -362,6 +365,7 @@ class CansCenter : Cans {
                     RegistrationState.None -> RegisterState.NONE
                     RegistrationState.Progress,
                     RegistrationState.Refreshing -> RegisterState.PROGRESS
+
                     else -> null
                 }
                 if (mapped != null) {
@@ -419,6 +423,14 @@ class CansCenter : Cans {
             Log.w(TAG, "onCallStateChanged $state : $message")
 
             when (state) {
+                Call.State.OutgoingInit, Call.State.Connected, Call.State.StreamsRunning -> {
+                    coreContext.notificationsManager.startActiveCallForeground()
+                }
+
+                else -> {}
+            }
+
+            when (state) {
                 Call.State.IncomingEarlyMedia, Call.State.IncomingReceived -> {
                     Log.w(TAG, "Call.State.IncomingEarlyMedia, Call.State.IncomingReceived")
                     // Only vibrate on IncomingReceived; IncomingEarlyMedia fires first for the
@@ -448,7 +460,10 @@ class CansCenter : Cans {
                         // on the remote TextureView (and losing nativeVideoWindowId) during our own
                         // direction-only re-INVITEs where the remote camera state is unchanged.
                         if (isRemoteCameraOn != lastRemoteCameraOnState) {
-                            Log.d(TAG, "onRemoteVideoStateChanged: $isRemoteCameraOn (was $lastRemoteCameraOnState, state=$state)")
+                            Log.d(
+                                TAG,
+                                "onRemoteVideoStateChanged: $isRemoteCameraOn (was $lastRemoteCameraOnState, state=$state)"
+                            )
                             lastRemoteCameraOnState = isRemoteCameraOn
                             listeners.forEach { it.onRemoteVideoStateChanged(isRemoteCameraOn) }
                         }
@@ -475,6 +490,7 @@ class CansCenter : Cans {
                             AudioRoute.SPEAKER -> {
                                 AudioRouteUtils.routeAudioToSpeaker(call)
                             }
+
                             AudioRoute.EARPIECE_OR_HEADSET -> {
                                 if (AudioRouteUtils.isHeadsetAudioRouteAvailable()) {
                                     AudioRouteUtils.routeAudioToHeadset(call)
@@ -482,6 +498,7 @@ class CansCenter : Cans {
                                     AudioRouteUtils.routeAudioToEarpiece(call)
                                 }
                             }
+
                             AudioRoute.BLUETOOTH -> {
                                 AudioRouteUtils.routeAudioToEarpiece(call)
                                 currentAudioRoute = AudioRoute.EARPIECE_OR_HEADSET
@@ -733,9 +750,33 @@ class CansCenter : Cans {
         audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
         Compatibility.setupAppStartupListener(context)
+        registerCallMicrophoneRetry(context)
         coreContext = CoreContextSDK(context)
         coreContext.start()
         computeUserAgent()
+    }
+
+    private var callMicrophoneRetryRegistered = false
+
+    // Adds microphone permissions to the call service upon activity resumption during active calls, handling cases where background answers (e.g., notification actions or headsets) cause initial rejections. No-ops once acquired.
+    private fun registerCallMicrophoneRetry(context: Context) {
+        if (callMicrophoneRetryRegistered) return
+        val application = context.applicationContext as? Application ?: return
+        application.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
+            override fun onActivityResumed(activity: Activity) {
+                if (this@CansCenter::coreContext.isInitialized && core.callsNb > 0) {
+                    coreContext.notificationsManager.startActiveCallForeground()
+                }
+            }
+
+            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {}
+            override fun onActivityStarted(activity: Activity) {}
+            override fun onActivityPaused(activity: Activity) {}
+            override fun onActivityStopped(activity: Activity) {}
+            override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
+            override fun onActivityDestroyed(activity: Activity) {}
+        })
+        callMicrophoneRetryRegistered = true
     }
 
     private fun createNotificationChannels(
@@ -1071,6 +1112,7 @@ class CansCenter : Cans {
         }
         call.acceptWithParams(params)
     }
+
     override fun isPauseState(): Boolean {
         return core.currentCall?.state == Call.State.Paused || core.currentCall?.state == Call.State.Pausing || core.currentCall?.state == Call.State.PausedByRemote
     }
@@ -1666,7 +1708,7 @@ class CansCenter : Cans {
             activity = activity
         ) { resultCallback ->
             if (resultCallback) {
-                Log.d("SDK","signOutOKTADomain -> removeAccountAll")
+                Log.d("SDK", "signOutOKTADomain -> removeAccountAll")
                 removeAccountAll()
             }
             callback(resultCallback)
@@ -1728,7 +1770,7 @@ class CansCenter : Cans {
                                                     passwordOKTA = decodedPassword
                                                     domainNameOKTA = signInResponse.data.domain_name
 
-                                                    Log.d("SDK","onTokenRefreshed -> removeAccountAll")
+                                                    Log.d("SDK", "onTokenRefreshed -> removeAccountAll")
                                                     removeAccountAll()
 
                                                     registerSIPBcrypt(
@@ -1870,7 +1912,7 @@ class CansCenter : Cans {
                     OktaWebAuth.checkSession(activity) { isSessionValid ->
                         if (isSessionValid) {
 //                            removeAccount()
-                            Log.d("SDK","checkSessionOKTAExpire -> removeAccountAll")
+                            Log.d("SDK", "checkSessionOKTAExpire -> removeAccountAll")
                             removeAccountAll()
                         }
                         callback(isSessionValid)
@@ -2076,12 +2118,14 @@ class CansCenter : Cans {
                 }
 
                 if (v3Data.user.passwordResetRequired) {
-                    val jsonPayload = Gson().toJson(mapOf(
-                        "action" to EVENT_PASSWORD_RESET,
-                        "token" to v3Data.token,
-                        "userId" to v3Data.user.id,
-                        "domainId" to v3Data.user.domainId
-                    ))
+                    val jsonPayload = Gson().toJson(
+                        mapOf(
+                            "action" to EVENT_PASSWORD_RESET,
+                            "token" to v3Data.token,
+                            "userId" to v3Data.user.id,
+                            "domainId" to v3Data.user.domainId
+                        )
+                    )
 
                     registerListeners.forEach { it.onRegistration(RegisterState.NONE, jsonPayload) }
                     return@launch
@@ -2211,71 +2255,78 @@ class CansCenter : Cans {
 
         sdkScope.launch {
             configureChatMutex.withLock {
-            if (core.globalState == org.linphone.core.GlobalState.On &&
-                core.config.getString("storage", "uri", "") == dbPath) {
-                return@withLock
-            }
+                if (core.globalState == org.linphone.core.GlobalState.On &&
+                    core.config.getString("storage", "uri", "") == dbPath
+                ) {
+                    return@withLock
+                }
 
-            val previousProxyList = core.proxyConfigList.toList()
-            val previousAuthList = core.authInfoList.toList()
+                val previousProxyList = core.proxyConfigList.toList()
+                val previousAuthList = core.authInfoList.toList()
 
-            core.removeListener(coreListenerStub)
-            if (core.globalState != org.linphone.core.GlobalState.Off) {
+                core.removeListener(coreListenerStub)
+                if (core.globalState != org.linphone.core.GlobalState.Off) {
+                    try {
+                        core.stop()
+                        kotlinx.coroutines.delay(300)
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Error stopping core: ${e.message}")
+                    }
+                }
+
+                val config = core.config
+                config.setString("storage", "backend", "sqlite")
+                config.setString("storage", "uri", dbPath)
+                config.setString("misc", "chat_database_path", dbPath)
+                config.setString("call_logs", "database_path", dbPath)
+                config.setBool("misc", "load_chat_rooms_from_db", true)
+                config.setBool("misc", "store_chat_logs", true)
+                config.setBool("misc", "chat_rooms_enabled", true)
+                config.setBool("misc", "hide_chat_rooms_from_removed_proxies", false)
+                config.setBool("misc", "hide_empty_chat_rooms", false)
+                config.setBool("misc", "group_chat_supported", false)
+                config.setString("misc", "file_transfer_protocol", "https")
+                core.fileTransferServer = DEFAULT_FILE_TRANSFER_SERVER
+                core.maxSizeForAutoDownloadIncomingFiles = -1
+                core.imdnToEverybodyThreshold = 1
+
                 try {
-                    core.stop()
-                    kotlinx.coroutines.delay(300)
+                    core.start()
+                    repeat(10) { core.iterate() }
                 } catch (e: Exception) {
-                    Log.e(TAG, "Error stopping core: ${e.message}")
+                    Log.e(TAG, "Failed to restart core: ${e.message}")
                 }
-            }
 
-            val config = core.config
-            config.setString("storage", "backend", "sqlite")
-            config.setString("storage", "uri", dbPath)
-            config.setString("misc", "chat_database_path", dbPath)
-            config.setString("call_logs", "database_path", dbPath)
-            config.setBool("misc", "load_chat_rooms_from_db", true)
-            config.setBool("misc", "store_chat_logs", true)
-            config.setBool("misc", "chat_rooms_enabled", true)
-            config.setBool("misc", "hide_chat_rooms_from_removed_proxies", false)
-            config.setBool("misc", "hide_empty_chat_rooms", false)
-            config.setBool("misc", "group_chat_supported", false)
-            config.setString("misc", "file_transfer_protocol", "https")
-            core.fileTransferServer = DEFAULT_FILE_TRANSFER_SERVER
-            core.maxSizeForAutoDownloadIncomingFiles = -1
-            core.imdnToEverybodyThreshold = 1
-
-            try {
-                core.start()
-                repeat(10) { core.iterate() }
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to restart core: ${e.message}")
-            }
-
-            if (core.accountList.isEmpty() && previousProxyList.isNotEmpty()) {
-                previousAuthList.forEach {
-                    try { core.addAuthInfo(it) } catch (e: Exception) {}
+                if (core.accountList.isEmpty() && previousProxyList.isNotEmpty()) {
+                    previousAuthList.forEach {
+                        try {
+                            core.addAuthInfo(it)
+                        } catch (e: Exception) {
+                        }
+                    }
+                    previousProxyList.forEach {
+                        try {
+                            core.addProxyConfig(it)
+                        } catch (e: Exception) {
+                        }
+                    }
                 }
-                previousProxyList.forEach {
-                    try { core.addProxyConfig(it) } catch (e: Exception) {}
+
+                val targetAccount = core.accountList.find {
+                    it.params.identityAddress?.username?.equals(currentUser, ignoreCase = true) == true
                 }
-            }
 
-            val targetAccount = core.accountList.find {
-                it.params.identityAddress?.username?.equals(currentUser, ignoreCase = true) == true
-            }
+                if (targetAccount != null) {
+                    core.defaultAccount = targetAccount
+                }
 
-            if (targetAccount != null) {
-                core.defaultAccount = targetAccount
-            }
+                core.addListener(coreListenerStub)
+                core.isNetworkReachable = true
+                core.refreshRegisters()
 
-            core.addListener(coreListenerStub)
-            core.isNetworkReachable = true
-            core.refreshRegisters()
+                core.config.sync()
 
-            core.config.sync()
-
-            repeat(5) { core.iterate() }
+                repeat(5) { core.iterate() }
             } // end configureChatMutex.withLock
         }
     }
@@ -2346,7 +2397,8 @@ class CansCenter : Cans {
                     state == ChatMessage.State.NotDelivered ||
                     state == ChatMessage.State.FileTransferError ||
                     state == ChatMessage.State.DeliveredToUser ||
-                    state == ChatMessage.State.Displayed) {
+                    state == ChatMessage.State.Displayed
+                ) {
 
                     msg.removeListener(this)
                 }
