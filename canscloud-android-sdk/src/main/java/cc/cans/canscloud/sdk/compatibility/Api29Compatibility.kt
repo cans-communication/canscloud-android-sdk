@@ -21,7 +21,10 @@ package cc.cans.canscloud.sdk.compatibility
 
 import android.Manifest
 import android.annotation.TargetApi
+import android.app.Notification
+import android.app.Service
 import android.content.Context
+import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.ImageDecoder
 import android.net.Uri
@@ -33,6 +36,10 @@ import org.linphone.core.tools.Log
 class Api29Compatibility {
     @Keep
     companion object {
+        fun startPhoneCallForegroundService(service: Service, notifId: Int, notif: Notification) {
+            service.startForeground(notifId, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL)
+        }
+
         fun hasTelecomManagerPermission(context: Context): Boolean {
             return Compatibility.hasPermission(context, Manifest.permission.READ_PHONE_STATE) &&
                     Compatibility.hasPermission(context, Manifest.permission.MANAGE_OWN_CALLS)

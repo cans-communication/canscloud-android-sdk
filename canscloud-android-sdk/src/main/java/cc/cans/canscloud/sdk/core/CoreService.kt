@@ -19,14 +19,15 @@
  */
 package cc.cans.canscloud.sdk.core
 
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Intent
-import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import cc.cans.canscloud.sdk.R
+import cc.cans.canscloud.sdk.compatibility.Compatibility
 import cc.cans.canscloud.sdk.core.CoreContextSDK.Companion.cansCenter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -54,6 +55,31 @@ class CoreService : CoreService() {
     }
 
     private fun startEarlyForeground() {
+        val notification = buildServiceNotification()
+        try {
+            Compatibility.startPhoneCallForegroundService(this, SERVICE_NOTIF_ID, notification)
+        } catch (e: Exception) {
+            Log.e("[Service] Failed to start early foreground: $e")
+        }
+    }
+
+    /**
+     * The notification this service shows under [id], or null if none is posted. Re-typing the
+     * service reposts it, so the notification the user sees doesn't change mid-call.
+     */
+    internal fun postedNotification(id: Int): Notification? {
+        return try {
+            getSystemService(NotificationManager::class.java)
+                ?.activeNotifications
+                ?.firstOrNull { it.id == id && it.tag == null }
+                ?.notification
+        } catch (e: Exception) {
+            Log.w("[Service] Can't read the posted notification [$id]: $e")
+            null
+        }
+    }
+
+    internal fun buildServiceNotification(): Notification {
         val channelId = getString(R.string.notification_channel_service_id)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = getSystemService(NotificationManager::class.java)
@@ -66,29 +92,24 @@ class CoreService : CoreService() {
                 },
             )
         }
-        val notification = NotificationCompat.Builder(this, channelId)
+        return NotificationCompat.Builder(this, channelId)
             .setContentTitle(getString(R.string.notification_channel_service_name))
             .setContentText(getString(R.string.service_description))
             .setSmallIcon(R.drawable.topbar_call_notification)
             .setOngoing(true)
             .build()
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL)
-            } else {
-                startForeground(1, notification)
-            }
-        } catch (e: Exception) {
-            Log.e("[Service] Failed to start early foreground: $e")
-        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // Defensive re-arm of the 5-second startForeground() rule: covers the service already
         // running (onCreate skipped) and cases where a later startForeground() call silently
         // fails (e.g. missing DATA_SYNC type on Android 15+). Uses PHONE_CALL type, which is
-        // always declared.
-        startEarlyForeground()
+        // always declared, but only when there is no call: a PHONE_CALL-only startForeground()
+        // replaces the types, dropping MICROPHONE (silent microphone once the screen goes off) and
+        // CAMERA from a live call. During a call the call types are re-applied instead.
+        if (!cansCenter().coreContext.notificationsManager.rearmCallForeground(this)) {
+            startEarlyForeground()
+        }
 
         if (cansCenter().corePreferences.keepServiceAlive) {
             Log.i("[Service] Starting as foreground to keep app alive in background")
@@ -180,6 +201,7 @@ class CoreService : CoreService() {
     }
 
     companion object {
+        private const val SERVICE_NOTIF_ID = 1
         private const val CALL_TERMINATION_GRACE_PERIOD_MS = 1000L
         private const val CALL_TERMINATION_POLL_INTERVAL_MS = 50L
     }

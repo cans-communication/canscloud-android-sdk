@@ -67,7 +67,10 @@ class Compatibility {
         fun hasPermission(context: Context, permission: String): Boolean {
             return when (Version.sdkAboveOrEqual(Version.API23_MARSHMALLOW_60)) {
                 true -> Api23Compatibility.hasPermission(context, permission)
-                else -> context.packageManager.checkPermission(permission, context.packageName) == PackageManager.PERMISSION_GRANTED
+                else -> context.packageManager.checkPermission(
+                    permission,
+                    context.packageName
+                ) == PackageManager.PERMISSION_GRANTED
             }
         }
 
@@ -214,6 +217,104 @@ class Compatibility {
                 Api34Compatibility.startCallForegroundService(service, notifId, notif, isCallActive)
             } else {
                 startForegroundService(service, notifId, notif)
+            }
+        }
+
+        /**
+         * Foreground with PHONE_CALL only, the type the manifest always declares (typeless below
+         * Android 10). Throws what `startForeground()` throws.
+         */
+        fun startPhoneCallForegroundService(service: Service, notifId: Int, notif: Notification) {
+            if (Version.sdkAboveOrEqual(Version.API29_ANDROID_10)) {
+                Api29Compatibility.startPhoneCallForegroundService(service, notifId, notif)
+            } else {
+                service.startForeground(notifId, notif)
+            }
+        }
+
+        /**
+         * Types the call service for active calls (see [Api34Compatibility.startActiveCallForegroundService]).
+         *
+         * Below API 34, a typeless startForeground gets all manifest types, so it reposts
+         * only when MICROPHONE is missing (unless [force]).
+         * @return true if it holds all possible call types.
+         */
+        fun startActiveCallForegroundService(
+            service: Service,
+            notifId: Int,
+            notif: Notification,
+            ringingOnly: Boolean,
+            isVideoCall: Boolean,
+            force: Boolean,
+        ): Boolean {
+            if (Version.sdkAboveOrEqual(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)) {
+                return Api34Compatibility.startActiveCallForegroundService(
+                    service,
+                    notifId,
+                    notif,
+                    ringingOnly,
+                    isVideoCall,
+                    force,
+                )
+            }
+            if (!force && serviceHoldsMicrophone(service)) return true
+            // The helper swallows a refusal, so report what the service actually holds.
+            startForegroundService(service, notifId, notif)
+            return serviceHoldsMicrophone(service)
+        }
+
+        /**
+         * Re-arms CoreService.onStartCommand while calls exist.
+         *
+         * On API 34+, re-applies call types (refusals keep current). Below 34, uses legacy
+         * behavior: typeless repost if holding MICROPHONE, else PHONE_CALL.
+         *
+         * @return false if the caller should re-arm with PHONE_CALL only.
+         */
+        fun rearmActiveCallForegroundService(
+            service: Service,
+            notifId: Int,
+            notif: Notification,
+            ringingOnly: Boolean,
+            isVideoCall: Boolean,
+        ): Boolean {
+            if (Version.sdkAboveOrEqual(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)) {
+                Api34Compatibility.startActiveCallForegroundService(
+                    service,
+                    notifId,
+                    notif,
+                    ringingOnly,
+                    isVideoCall,
+                    force = true,
+                )
+                return true
+            }
+            if (!serviceHoldsMicrophone(service)) return false
+            startForegroundService(service, notifId, notif)
+            return serviceHoldsMicrophone(service)
+        }
+
+        /**
+         * After the last call, drops the call-only types (MICROPHONE, CAMERA) the service still
+         * holds. True if it re-typed. No-op below 34, where the types come from the manifest.
+         */
+        fun releaseCallForegroundTypes(service: Service, notifId: Int, notif: Notification): Boolean {
+            if (Version.sdkAboveOrEqual(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)) {
+                return Api34Compatibility.releaseCallForegroundTypes(service, notifId, notif)
+            }
+            return false
+        }
+
+        /**
+         * Whether the service's current foreground types include MICROPHONE — read from the
+         * system each time, so it can't go stale when the service is re-typed, stopped or
+         * recreated. Below API 30 there is no microphone type and no background restriction.
+         */
+        fun serviceHoldsMicrophone(service: Service): Boolean {
+            return if (Version.sdkAboveOrEqual(Build.VERSION_CODES.R)) {
+                Api30Compatibility.serviceHoldsMicrophone(service)
+            } else {
+                true
             }
         }
 

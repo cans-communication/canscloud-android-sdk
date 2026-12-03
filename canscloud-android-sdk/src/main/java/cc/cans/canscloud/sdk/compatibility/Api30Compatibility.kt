@@ -22,7 +22,9 @@ package cc.cans.canscloud.sdk.compatibility
 import android.Manifest
 import android.annotation.TargetApi
 import android.app.Activity
+import android.app.Service
 import android.content.Context
+import android.content.pm.ServiceInfo
 import androidx.annotation.Keep
 import androidx.fragment.app.Fragment
 import cc.cans.canscloud.sdk.compatibility.Compatibility
@@ -32,6 +34,12 @@ import org.linphone.core.tools.Log
 class Api30Compatibility {
     @Keep
     companion object {
+        fun serviceHoldsMicrophone(service: Service): Boolean {
+            // FOREGROUND_SERVICE_TYPE_MANIFEST (-1) has every bit set: a typeless
+            // startForeground() below 34 gets every manifest type, MICROPHONE included.
+            return (service.foregroundServiceType and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) != 0
+        }
+
         fun hasReadPhoneNumbersPermission(context: Context): Boolean {
             val granted = Compatibility.hasPermission(context, Manifest.permission.READ_PHONE_NUMBERS)
             if (granted) {
