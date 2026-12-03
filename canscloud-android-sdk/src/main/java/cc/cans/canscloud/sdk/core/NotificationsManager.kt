@@ -49,23 +49,89 @@ class NotificationsManager(private val context: Context) {
     var service: CoreService? = null
     lateinit var callState: CallState
 
-    /** A call is live and the service really holds MICROPHONE right now (read from the system). */
-    fun hasActiveCallForeground(): Boolean {
-        val coreService = service ?: return false
-        return cansCenter().core.callsNb > 0 && Compatibility.serviceHoldsMicrophone(coreService)
-    }
-
-    // Adds `FOREGROUND_SERVICE_TYPE_MICROPHONE` to active call foreground services following user actions (dialing, answering) or activity resumption during calls, preventing Android 14+ background microphone silences. Refused attempts (e.g., background notification/headset answers) defer acquisition until the next activity resume.
+    // Adds required active call foreground types (`MICROPHONE` and `CAMERA` for video calls) to prevent Android 14+ background recording silences. Triggered after user actions (dial/answer) and activity resumptions while visible; retries on subsequent resumes if refused (e.g., headset answers with screen off). No-ops if all types are already held.
     fun startActiveCallForeground() {
         if (cansCenter().core.callsNb == 0) return
         val coreService = service
         if (coreService == null) {
-            Log.w("[Notifications Manager] No CoreService yet, can't add MICROPHONE to the call foreground service")
+            Log.w("[Notifications Manager] No CoreService yet, can't add the call types to the foreground service")
             return
         }
-        if (Compatibility.serviceHoldsMicrophone(coreService)) return
-        val applied = coreService.startActiveCallForeground()
-        Log.i("[Notifications Manager] Call foreground service with MICROPHONE applied=[$applied]")
+        applyCallForegroundTypes(coreService, force = false)
+    }
+
+    // Re-arms `CoreService.onStartCommand` during active calls with full foreground call types (preventing `PHONE_CALL`-only resets that would drop `MICROPHONE`/`CAMERA`). Returns false if no calls exist or below API 34 (falling back to `PHONE_CALL`-only re-arm).
+    fun rearmCallForeground(coreService: CoreService): Boolean {
+        if (cansCenter().core.callsNb == 0) return false
+        val (notifId, notification) = currentForegroundNotification(coreService)
+        val (ringingOnly, isVideoCall) = callsForegroundState()
+        val rearmed = Compatibility.rearmActiveCallForegroundService(
+            coreService,
+            notifId,
+            notification,
+            ringingOnly,
+            isVideoCall,
+        )
+        if (rearmed) currentForegroundServiceNotificationId = notifId
+        Log.i("[Notifications Manager] Call foreground service re-armed with the call types=[$rearmed]")
+        return rearmed
+    }
+
+    private fun applyCallForegroundTypes(coreService: CoreService, force: Boolean): Boolean {
+        val (notifId, notification) = currentForegroundNotification(coreService)
+        val (ringingOnly, isVideoCall) = callsForegroundState()
+        currentForegroundServiceNotificationId = notifId
+        val complete = Compatibility.startActiveCallForegroundService(
+            coreService,
+            notifId,
+            notification,
+            ringingOnly,
+            isVideoCall,
+            force,
+        )
+        if (force || !complete) {
+            Log.i("[Notifications Manager] Call foreground service holds every type the calls can use=[$complete]")
+        }
+        return complete
+    }
+
+    // Tracks the active service notification ID and instance, ensuring re-typings repost the identical notification without visual disruption. Falls back to the service's own defaults if unassigned.
+    private fun currentForegroundNotification(coreService: CoreService): Pair<Int, Notification> {
+        val notifId = currentForegroundServiceNotificationId.takeIf { it != 0 } ?: SERVICE_NOTIF_ID
+        val notification = coreService.postedNotification(notifId)
+            ?: serviceNotification.takeIf { currentForegroundServiceNotificationId == SERVICE_NOTIF_ID }
+            ?: coreService.buildServiceNotification()
+        return notifId to notification
+    }
+
+    /** (every call is still ringing, a call that isn't ringing uses video) */
+    private fun callsForegroundState(): Pair<Boolean, Boolean> {
+        val calls = cansCenter().core.calls
+        val ringing = { call: Call ->
+            call.state == Call.State.IncomingReceived ||
+                    call.state == Call.State.IncomingEarlyMedia ||
+                    call.state == Call.State.PushIncomingReceived
+        }
+        val ringingOnly = calls.isNotEmpty() && calls.all(ringing)
+        val isVideoCall = calls.any { call ->
+            !ringing(call) && try {
+                call.currentParams.isVideoEnabled || call.params.isVideoEnabled
+            } catch (e: Exception) {
+                false
+            }
+        }
+        return ringingOnly to isVideoCall
+    }
+
+    // Re-types the service after the last call ends (reverting active `MICROPHONE`/`CAMERA` types back to standard call-free foreground types like `PHONE_CALL` and keep-alives) while reposting the identical active notification.
+    private fun releaseCallForegroundTypes(coreService: CoreService) {
+        if (cansCenter().core.callsNb > 0 || currentForegroundServiceNotificationId == 0) return
+        val (notifId, notification) = currentForegroundNotification(coreService)
+        if (!Compatibility.releaseCallForegroundTypes(coreService, notifId, notification)) return
+        Log.i("[Notifications Manager] Last call ended, call types dropped from the foreground service")
+        if (cansCenter().corePreferences.keepServiceAlive) {
+            startForegroundToKeepAppAlive(coreService, false)
+        }
     }
 
     /* Service related */
@@ -183,14 +249,18 @@ class NotificationsManager(private val context: Context) {
             "[Notifications Manager] Starting service as foreground [$currentForegroundServiceNotificationId]",
         )
 
-        // Preserves call foreground types across all call states (including ringing), preventing fallback to the `DATA_SYNC`-only "no call" mask. Retains existing types if MICROPHONE requests are refused.
-        val isActiveCall = cansCenter().core.callsNb > 0
+        // During a call (ringing included) apply the call types for its state, never the "no
+        // call" DATA_SYNC mask; a refused attempt keeps the types already held.
+        if (cansCenter().core.callsNb > 0) {
+            applyCallForegroundTypes(coreService, force = true)
+            return
+        }
 
         Compatibility.startDataSyncForegroundService(
             coreService,
             currentForegroundServiceNotificationId,
             notification,
-            isActiveCall,
+            false,
         )
     }
 
@@ -214,11 +284,16 @@ class NotificationsManager(private val context: Context) {
         )
 
         // During a call keep the call types; the "no call" mask (DATA_SYNC only) would replace them.
+        if (cansCenter().core.callsNb > 0) {
+            applyCallForegroundTypes(coreService, force = true)
+            return
+        }
+
         Compatibility.startDataSyncForegroundService(
             coreService,
             currentForegroundServiceNotificationId,
             notification,
-            cansCenter().core.callsNb > 0,
+            false,
         )
     }
 
@@ -274,9 +349,12 @@ class NotificationsManager(private val context: Context) {
     }
 
     fun stopCallForeground() {
-        if (service != null && currentForegroundServiceNotificationId != SERVICE_NOTIF_ID && !cansCenter().corePreferences.keepServiceAlive) {
+        val coreService = service ?: return
+        if (currentForegroundServiceNotificationId != SERVICE_NOTIF_ID && !cansCenter().corePreferences.keepServiceAlive) {
             Log.i("[Notifications Manager] Stopping call notification [$currentForegroundServiceNotificationId] used as foreground service")
             stopForegroundNotification()
+        } else {
+            releaseCallForegroundTypes(coreService)
         }
     }
 

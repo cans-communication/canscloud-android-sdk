@@ -99,35 +99,60 @@ class Api34Compatibility {
             }
         }
 
-        // Re-types the running call service with `MICROPHONE` (and `CAMERA` if granted) to prevent Android 14+ background recording silences ("App op 27 missing"). Must be invoked from a user action while visible; returns true if `MICROPHONE` is acquired.
+        /**
+         * Types active calls (masks: [CallForegroundTypes]) so foreground exit
+         * doesn't silence audio ("App op 27 missing"). Reposts [notif] under [notifId].
+         *
+         * Skips if already holding all types (unless [force]). Safe against refusal.
+         * @return true if it now holds all possible call types.
+         */
         fun startActiveCallForegroundService(
             service: Service,
             notifId: Int,
             notif: Notification,
+            ringingOnly: Boolean,
+            isVideoCall: Boolean,
+            force: Boolean,
         ): Boolean {
             val permissions = PermissionHelper.singletonHolder().get()
-            // Keep whatever the service already holds (e.g. CAMERA on a video call): the
-            // camera-less retry below must not drop a type, only fail to add one.
-            val held = service.foregroundServiceType.takeIf { it > 0 } ?: 0
-            var mask = ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or held
-            if (permissions.hasRecordAudioPermission()) {
-                mask = mask or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            } else {
+            val hasRecordAudio = permissions.hasRecordAudioPermission()
+            val hasCamera = permissions.hasCameraPermission()
+            val held = service.foregroundServiceType
+            if (!force && !CallForegroundTypes.needsRetype(held, ringingOnly, isVideoCall, hasRecordAudio, hasCamera)) {
+                return true
+            }
+            if (!ringingOnly && !hasRecordAudio) {
                 Log.w("[Api34 Compatibility] RECORD_AUDIO not granted, call service can't hold FOREGROUND_SERVICE_TYPE_MICROPHONE")
             }
-            val maskWithCamera = if (permissions.hasCameraPermission()) {
-                mask or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-            } else {
-                mask
+            val attempts = CallForegroundTypes.attempts(held, ringingOnly, isVideoCall, hasRecordAudio, hasCamera)
+            Log.i(
+                "[Api34 Compatibility] Typing call service (ringingOnly=[$ringingOnly], video=[$isVideoCall]), held [${
+                    CallForegroundTypes.hex(
+                        held
+                    )
+                }], attempts ${attempts.map { CallForegroundTypes.hex(it) }}",
+            )
+            for (mask in attempts) {
+                if (tryStartForeground(service, notifId, notif, mask)) break
             }
-            if (!tryStartForeground(service, notifId, notif, maskWithCamera) && maskWithCamera != mask) {
-                // CAMERA is refused on its own in some states; keep the microphone at least.
-                Log.w("[Api34 Compatibility] Retrying call service foreground without FOREGROUND_SERVICE_TYPE_CAMERA")
-                tryStartForeground(service, notifId, notif, mask)
-            }
-            // Success means MICROPHONE is actually held, so a caller retries later (e.g. after
-            // RECORD_AUDIO is granted mid-call) instead of treating a PHONE_CALL-only typing as done.
-            return (service.foregroundServiceType and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) != 0
+            return !CallForegroundTypes.needsRetype(
+                service.foregroundServiceType,
+                ringingOnly,
+                isVideoCall,
+                hasRecordAudio,
+                hasCamera,
+            )
+        }
+
+        /**
+         * Drops MICROPHONE/CAMERA after the last call by re-typing to PHONE_CALL
+         * (manifest default) and reposting [notif].
+         *
+         * @return false if nothing to drop or refused (types are preserved).
+         */
+        fun releaseCallForegroundTypes(service: Service, notifId: Int, notif: Notification): Boolean {
+            if (!CallForegroundTypes.holdsCallOnlyTypes(service.foregroundServiceType)) return false
+            return tryStartForeground(service, notifId, notif, CallForegroundTypes.PHONE_CALL)
         }
 
         private fun tryStartForeground(
@@ -139,21 +164,23 @@ class Api34Compatibility {
             return try {
                 service.startForeground(notifId, notif, mask)
                 Log.i(
-                    "[Api34 Compatibility] Call service foreground types requested [0x${Integer.toHexString(mask)}], now [0x${
-                        Integer.toHexString(
+                    "[Api34 Compatibility] Call service foreground types requested [${CallForegroundTypes.hex(mask)}], now [${
+                        CallForegroundTypes.hex(
                             service.foregroundServiceType
                         )
                     }]",
                 )
                 true
-            } catch (fssnae: ForegroundServiceStartNotAllowedException) {
-                Log.e("[Api34 Compatibility] Can't type call service [0x${Integer.toHexString(mask)}]! $fssnae")
-                false
-            } catch (se: SecurityException) {
-                Log.e("[Api34 Compatibility] Can't type call service [0x${Integer.toHexString(mask)}]! $se")
-                false
             } catch (e: Exception) {
-                Log.e("[Api34 Compatibility] Can't type call service [0x${Integer.toHexString(mask)}]! $e")
+                // ForegroundServiceStartNotAllowedException, SecurityException (while-in-use type
+                // refused, missing permission), IllegalArgumentException (type not in the manifest).
+                Log.e(
+                    "[Api34 Compatibility] Can't type call service [${CallForegroundTypes.hex(mask)}], still [${
+                        CallForegroundTypes.hex(
+                            service.foregroundServiceType
+                        )
+                    }]! $e",
+                )
                 false
             }
         }
