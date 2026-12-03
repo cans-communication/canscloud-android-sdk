@@ -20,8 +20,10 @@
 package cc.cans.canscloud.sdk.compatibility
 
 import android.app.Activity
+import android.app.ActivityManager
 import android.app.Notification
 import android.app.Service
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -310,6 +312,28 @@ class Compatibility {
          * system each time, so it can't go stale when the service is re-typed, stopped or
          * recreated. Below API 30 there is no microphone type and no background restriction.
          */
+        /**
+         * Whether [service] is a foreground service right now, asked from the system's list of
+         * this app's running services. `getForegroundServiceType()` can't answer this: after
+         * Linphone's AndroidPlatformHelper calls `stopForeground(true)` (a service started with no
+         * call), Android 12 still reports the old types (device-seen on a Galaxy A12, 2026-12-03),
+         * and `stopForeground` is final, so the call can't be intercepted. Unknown → true (the
+         * previous behaviour).
+         */
+        fun isServiceForeground(service: Service): Boolean {
+            return try {
+                val am = service.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                    ?: return true
+                val component = ComponentName(service, service.javaClass)
+                @Suppress("DEPRECATION")
+                val info = am.getRunningServices(Int.MAX_VALUE).firstOrNull { it.service == component }
+                    ?: return true
+                info.foreground
+            } catch (e: Exception) {
+                true
+            }
+        }
+
         fun serviceHoldsMicrophone(service: Service): Boolean {
             return if (Version.sdkAboveOrEqual(Build.VERSION_CODES.R)) {
                 Api30Compatibility.serviceHoldsMicrophone(service)
