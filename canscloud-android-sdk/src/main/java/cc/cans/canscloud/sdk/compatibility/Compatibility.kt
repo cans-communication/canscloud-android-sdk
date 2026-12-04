@@ -37,7 +37,6 @@ import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationManagerCompat
 import androidx.fragment.app.Fragment
 import cc.cans.canscloud.sdk.telecom.NativeCallWrapper
-import org.linphone.core.tools.Log
 import org.linphone.mediastream.Version
 
 @Suppress("DEPRECATION")
@@ -299,7 +298,6 @@ class Compatibility {
                 service.startForeground(notifId, notif)
                 true
             } catch (e: Exception) {
-                Log.e("[Compatibility] Typeless call foreground re-arm refused: $e")
                 false
             }
         }
@@ -316,13 +314,12 @@ class Compatibility {
         }
 
         /**
-         * Whether [service] is a foreground service right now, asked from the system's list of
-         * this app's running services (since Android 8 the list holds only the caller's own).
-         * `getForegroundServiceType()` can't answer this: after Linphone's AndroidPlatformHelper
-         * calls `stopForeground(true)` (a service started with no call), Android 12 still reports
-         * the old types, and `stopForeground` is final,
-         * so the call can't be intercepted. Unknown → false, so the caller reposts: a needless
-         * repost is harmless, a missed one silences the mic. Only called while a call exists.
+         * Checks if [service] is currently a foreground service via running services list (Android 8+).
+         *
+         * Bypasses `getForegroundServiceType()` due to an Android 12 bug where `stopForeground(true)`
+         * leaves stale types. Unknown status defaults to false to force a safe repost (preventing mic silence).
+         *
+         * Only called while a call exists.
          */
         fun isServiceForeground(service: Service): Boolean {
             return try {
