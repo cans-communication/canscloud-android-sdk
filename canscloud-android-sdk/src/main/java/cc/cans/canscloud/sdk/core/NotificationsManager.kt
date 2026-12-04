@@ -23,7 +23,6 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
-import android.os.Build
 import android.content.Intent
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -50,24 +49,15 @@ class NotificationsManager(private val context: Context) {
     var service: CoreService? = null
     lateinit var callState: CallState
 
-    /**
-     * Android 14+ call foreground types fix (re-typing, re-arm, no stop during calls).
-     *
-     * Below API 34, typeless startForeground gets all manifest types. To prevent
-     * Android 12 regressions (e.g., Galaxy A31 SM-A315G), keep 3.1.3 behavior below API 34.
-     */
-    private val usesCallForegroundTypes: Boolean
-        get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
-
     // Adds required active call foreground types (`MICROPHONE` and `CAMERA` for video calls) to prevent Android 14+ background recording silences. Triggered after user actions (dial/answer) and activity resumptions while visible; retries on subsequent resumes if refused (e.g., headset answers with screen off). No-ops if all types are already held.
     //
-    // Runs on every API level. Below 34 it reposts (typeless, so every manifest type) only when
-    // the service doesn't hold MICROPHONE, which includes "not foreground at all": Linphone's
-    // AndroidPlatformHelper stops the foreground notification of a service started with no call
-    // ("shut it down quickly after") but its CoreService still thinks it is foreground, so the
-    // next call never calls showForegroundServiceNotification(). Without this the whole call runs
-    // with no foreground service and Android 11-13 silence the mic once the screen locks
-    // (device-seen on a Galaxy A12 / Android 12, 2026-12-03).
+    // Runs on every API level (below 34 the repost is typeless, so every manifest type). It first
+    // asks whether the service is foreground at all and forces a repost when it isn't: Linphone's
+    // AndroidPlatformHelper calls stopForeground(true) on a service started with no call ("shut it
+    // down quickly after") while its CoreService and this manager still think it is foreground,
+    // so the next call never re-foregrounds it, and the held types still read as before (stale),
+    // so they can't detect this. Without the check the whole call runs with no foreground service
+    // and the mic is silenced once the screen locks.
     fun startActiveCallForeground() {
         if (cansCenter().core.callsNb == 0) return
         val coreService = service
@@ -78,18 +68,11 @@ class NotificationsManager(private val context: Context) {
         // The held types can be stale (see Compatibility.isServiceForeground), so ask whether
         // the service is foreground at all and force a repost when it isn't.
         val isForeground = Compatibility.isServiceForeground(coreService)
-        if (!isForeground) {
-            Log.w("[Notifications Manager] Call in progress but the service isn't foreground, starting it as foreground again")
-        } else if (!usesCallForegroundTypes) {
-            if (Compatibility.serviceHoldsMicrophone(coreService)) return
-            Log.w("[Notifications Manager] Call in progress but the service doesn't hold MICROPHONE, starting it as foreground again")
-        }
         applyCallForegroundTypes(coreService, force = !isForeground)
     }
 
-    // Re-arms `CoreService.onStartCommand` during active calls with full foreground call types (preventing `PHONE_CALL`-only resets that would drop `MICROPHONE`/`CAMERA`). Returns false if no calls exist or below API 34 (falling back to `PHONE_CALL`-only re-arm).
+    // Re-arms `CoreService.onStartCommand` during active calls with the call types (preventing `PHONE_CALL`-only resets that would drop `MICROPHONE`/`CAMERA`), on every API level. Returns false if there is no call or the repost failed, so the caller falls back to the `PHONE_CALL`-only re-arm.
     fun rearmCallForeground(coreService: CoreService): Boolean {
-        if (!usesCallForegroundTypes) return false
         if (cansCenter().core.callsNb == 0) return false
         val (notifId, notification) = currentForegroundNotification(coreService)
         val (ringingOnly, isVideoCall) = callsForegroundState()
@@ -279,7 +262,7 @@ class NotificationsManager(private val context: Context) {
 
         // During a call (ringing included) apply the call types for its state, never the "no
         // call" DATA_SYNC mask; a refused attempt keeps the types already held.
-        if (usesCallForegroundTypes && cansCenter().core.callsNb > 0) {
+        if (cansCenter().core.callsNb > 0) {
             applyCallForegroundTypes(coreService, force = true)
             return
         }
@@ -312,7 +295,7 @@ class NotificationsManager(private val context: Context) {
         )
 
         // During a call keep the call types; the "no call" mask (DATA_SYNC only) would replace them.
-        if (usesCallForegroundTypes && cansCenter().core.callsNb > 0) {
+        if (cansCenter().core.callsNb > 0) {
             applyCallForegroundTypes(coreService, force = true)
             return
         }
@@ -364,7 +347,7 @@ class NotificationsManager(private val context: Context) {
     }
 
     fun stopForegroundNotificationIfPossible() {
-        if (usesCallForegroundTypes && cansCenter().core.callsNb > 0) {
+        if (cansCenter().core.callsNb > 0) {
             // e.g. the post-boot/push delayed check firing while a call is up: stopping would
             // drop MICROPHONE and the far end would hear silence once the screen goes off.
             Log.i("[Notifications Manager] Call in progress, keeping the foreground service")
