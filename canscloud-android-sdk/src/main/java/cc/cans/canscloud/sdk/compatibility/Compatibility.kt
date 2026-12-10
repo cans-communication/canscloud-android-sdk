@@ -20,8 +20,10 @@
 package cc.cans.canscloud.sdk.compatibility
 
 import android.app.Activity
+import android.app.ActivityManager
 import android.app.Notification
 import android.app.Service
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -41,6 +43,8 @@ import org.linphone.mediastream.Version
 class Compatibility {
     @Keep
     companion object {
+        private const val RUNNING_SERVICES_LIMIT = 50
+
         const val BLUETOOTH_CONNECT = "android.permission.BLUETOOTH_CONNECT"
 
         @JvmStatic
@@ -266,10 +270,11 @@ class Compatibility {
         /**
          * Re-arms CoreService.onStartCommand while calls exist.
          *
-         * On API 34+, re-applies call types (refusals keep current). Below 34, uses legacy
-         * behavior: typeless repost if holding MICROPHONE, else PHONE_CALL.
+         * On API 34+, re-applies call types (refusals keep current). Below 34, always a typeless
+         * repost (every manifest type, MICROPHONE included): a PHONE_CALL-only re-arm during a
+         * call would drop MICROPHONE, and the held types can be stale, so they aren't consulted.
          *
-         * @return false if the caller should re-arm with PHONE_CALL only.
+         * @return false if the repost failed and the caller should re-arm with PHONE_CALL only.
          */
         fun rearmActiveCallForegroundService(
             service: Service,
@@ -289,9 +294,12 @@ class Compatibility {
                 )
                 return true
             }
-            if (!serviceHoldsMicrophone(service)) return false
-            startForegroundService(service, notifId, notif)
-            return serviceHoldsMicrophone(service)
+            return try {
+                service.startForeground(notifId, notif)
+                true
+            } catch (e: Exception) {
+                false
+            }
         }
 
         /**
@@ -306,9 +314,31 @@ class Compatibility {
         }
 
         /**
-         * Whether the service's current foreground types include MICROPHONE — read from the
-         * system each time, so it can't go stale when the service is re-typed, stopped or
-         * recreated. Below API 30 there is no microphone type and no background restriction.
+         * Checks if [service] is currently a foreground service via running services list (Android 8+).
+         *
+         * Bypasses `getForegroundServiceType()` due to an Android 12 bug where `stopForeground(true)`
+         * leaves stale types. Unknown status defaults to false to force a safe repost (preventing mic silence).
+         *
+         * Only called while a call exists.
+         */
+        fun isServiceForeground(service: Service): Boolean {
+            return try {
+                val am = service.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                    ?: return false
+                val component = ComponentName(service, service.javaClass)
+                @Suppress("DEPRECATION")
+                am.getRunningServices(RUNNING_SERVICES_LIMIT)
+                    .firstOrNull { it.service == component }
+                    ?.foreground ?: false
+            } catch (e: Exception) {
+                false
+            }
+        }
+
+        /**
+         * Whether the service's current foreground types include MICROPHONE. These types can be
+         * stale after a `stopForeground()` (see [isServiceForeground]), so check that first.
+         * Below API 30 there is no microphone type and no background restriction.
          */
         fun serviceHoldsMicrophone(service: Service): Boolean {
             return if (Version.sdkAboveOrEqual(Build.VERSION_CODES.R)) {

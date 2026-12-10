@@ -50,6 +50,14 @@ class NotificationsManager(private val context: Context) {
     lateinit var callState: CallState
 
     // Adds required active call foreground types (`MICROPHONE` and `CAMERA` for video calls) to prevent Android 14+ background recording silences. Triggered after user actions (dial/answer) and activity resumptions while visible; retries on subsequent resumes if refused (e.g., headset answers with screen off). No-ops if all types are already held.
+    //
+    // Runs on every API level (below 34 the repost is typeless, so every manifest type). It first
+    // asks whether the service is foreground at all and forces a repost when it isn't: Linphone's
+    // AndroidPlatformHelper calls stopForeground(true) on a service started with no call ("shut it
+    // down quickly after") while its CoreService and this manager still think it is foreground,
+    // so the next call never re-foregrounds it, and the held types still read as before (stale),
+    // so they can't detect this. Without the check the whole call runs with no foreground service
+    // and the mic is silenced once the screen locks.
     fun startActiveCallForeground() {
         if (cansCenter().core.callsNb == 0) return
         val coreService = service
@@ -57,10 +65,13 @@ class NotificationsManager(private val context: Context) {
             Log.w("[Notifications Manager] No CoreService yet, can't add the call types to the foreground service")
             return
         }
-        applyCallForegroundTypes(coreService, force = false)
+        // The held types can be stale (see Compatibility.isServiceForeground), so ask whether
+        // the service is foreground at all and force a repost when it isn't.
+        val isForeground = Compatibility.isServiceForeground(coreService)
+        applyCallForegroundTypes(coreService, force = !isForeground)
     }
 
-    // Re-arms `CoreService.onStartCommand` during active calls with full foreground call types (preventing `PHONE_CALL`-only resets that would drop `MICROPHONE`/`CAMERA`). Returns false if no calls exist or below API 34 (falling back to `PHONE_CALL`-only re-arm).
+    // Re-arms `CoreService.onStartCommand` during active calls with the call types (preventing `PHONE_CALL`-only resets that would drop `MICROPHONE`/`CAMERA`), on every API level. Returns false if there is no call or the repost failed, so the caller falls back to the `PHONE_CALL`-only re-arm.
     fun rearmCallForeground(coreService: CoreService): Boolean {
         if (cansCenter().core.callsNb == 0) return false
         val (notifId, notification) = currentForegroundNotification(coreService)
