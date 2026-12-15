@@ -411,6 +411,29 @@ class CansCenter : Cans {
             }
         }
 
+        /**
+         * Tear down call audio (SCO off, MODE_NORMAL) only after the last call ends.
+         * Otherwise a remaining call (add call, call waiting) is left in MODE_NORMAL: quiet mic,
+         * earpiece route lost. Some devices report isBluetoothScoOn true without Bluetooth.
+         */
+        private fun releaseCallAudioIfNoOtherCall(core: Core, endedCall: Call) {
+            val otherCallLive = core.calls.any {
+                it != endedCall &&
+                        it.state != Call.State.End &&
+                        it.state != Call.State.Released &&
+                        it.state != Call.State.Error
+            }
+            if (otherCallLive) {
+                Log.i(TAG, "[CallAudio] call ended beside a live call, keeping call audio mode")
+                return
+            }
+            if (audioManager?.isBluetoothScoOn == true) {
+                audioManager?.stopBluetoothSco()
+                audioManager?.isBluetoothScoOn = false
+                audioManager?.mode = AudioManager.MODE_NORMAL
+            }
+        }
+
         override fun onCallStateChanged(
             core: Core,
             call: Call,
@@ -510,11 +533,7 @@ class CansCenter : Cans {
                 Call.State.Error -> {
                     lastRemoteCameraOnState = null
                     updateMissedCallLogs()
-                    if (audioManager?.isBluetoothScoOn == true) {
-                        audioManager?.stopBluetoothSco()
-                        audioManager?.isBluetoothScoOn = false
-                        audioManager?.mode = AudioManager.MODE_NORMAL
-                    }
+                    releaseCallAudioIfNoOtherCall(core, call)
                     mVibrator.cancel()
 
                     setListenerCall(CallState.Error)
@@ -523,11 +542,7 @@ class CansCenter : Cans {
                 Call.State.End -> {
                     lastRemoteCameraOnState = null
                     updateMissedCallLogs()
-                    if (audioManager?.isBluetoothScoOn == true) {
-                        audioManager?.stopBluetoothSco()
-                        audioManager?.isBluetoothScoOn = false
-                        audioManager?.mode = AudioManager.MODE_NORMAL
-                    }
+                    releaseCallAudioIfNoOtherCall(core, call)
                     mVibrator.cancel()
                 }
 
