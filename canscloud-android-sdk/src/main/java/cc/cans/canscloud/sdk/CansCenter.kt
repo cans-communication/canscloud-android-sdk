@@ -411,18 +411,31 @@ class CansCenter : Cans {
             }
         }
 
+        /** Placed/talking call states only: excludes ringing (ringtone uses the ringer), push placeholders, and ended. */
+        private val callAudioStates = setOf(
+            Call.State.OutgoingInit,
+            Call.State.OutgoingProgress,
+            Call.State.OutgoingRinging,
+            Call.State.OutgoingEarlyMedia,
+            Call.State.EarlyUpdating,
+            Call.State.EarlyUpdatedByRemote,
+            Call.State.Connected,
+            Call.State.StreamsRunning,
+            Call.State.Pausing,
+            Call.State.Paused,
+            Call.State.PausedByRemote,
+            Call.State.Resuming,
+            Call.State.Updating,
+            Call.State.UpdatedByRemote,
+        )
+
         /**
          * Tear down call audio (SCO off, MODE_NORMAL) only after the last call ends.
-         * Otherwise a remaining call (add call, call waiting) is left in MODE_NORMAL: quiet mic,
+         * Otherwise a remaining call (add call, answered call waiting) is left in MODE_NORMAL: quiet mic,
          * earpiece route lost. Some devices report isBluetoothScoOn true without Bluetooth.
          */
         private fun releaseCallAudioIfNoOtherCall(core: Core, endedCall: Call) {
-            val otherCallLive = core.calls.any {
-                it != endedCall &&
-                        it.state != Call.State.End &&
-                        it.state != Call.State.Released &&
-                        it.state != Call.State.Error
-            }
+            val otherCallLive = core.calls.any { it != endedCall && it.state in callAudioStates }
             if (otherCallLive) {
                 Log.i(TAG, "[CallAudio] call ended beside a live call, keeping call audio mode")
                 return
