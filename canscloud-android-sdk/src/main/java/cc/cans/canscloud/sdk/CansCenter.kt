@@ -62,6 +62,7 @@ import com.okta.oidc.AuthenticationPayload
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -103,6 +104,12 @@ data class Notifiable(val notificationId: Int) {
 class CansCenter : Cans {
     companion object {
         const val DEFAULT_FILE_TRANSFER_SERVER = "https://files.linphone.org/http-file-transfer-server/hft.php"
+
+        /**
+         * How long [removeAccount] waits for the server to confirm the unregister before it removes
+         * the account anyway (offline, server not answering). Kept under CANSCall's own 5 s wait.
+         */
+        private const val ACCOUNT_UNREGISTER_TIMEOUT_MS = 4000L
     }
 
     override lateinit var core: Core
@@ -298,6 +305,13 @@ class CansCenter : Cans {
 
     private var accountToDelete: Account? = null
 
+    /**
+     * Accounts [removeAccount] has asked to unregister and that are still in the Core: removed for
+     * good by [finishAccountRemoval] on Cleared / Failed, or after [ACCOUNT_UNREGISTER_TIMEOUT_MS].
+     * A set, not one slot, so removing two accounts in a row doesn't lose the first.
+     */
+    private val accountsPendingRemoval = mutableSetOf<Account>()
+
     private var currentAudioRoute: AudioRoute = AudioRoute.EARPIECE_OR_HEADSET
 
     private var lastRemoteCameraOnState: Boolean? = null
@@ -310,7 +324,7 @@ class CansCenter : Cans {
         ) {
             Log.i("[$TAG: onRegistrationStateChanged]", "Registration state is $state: $message")
             if (state == RegistrationState.Cleared && account == accountToDelete) {
-                deleteAccount(account)
+                finishAccountRemoval(account)
                 registerAccountListeners.forEach { it.onRegistration(RegisterState.CLEARED) }
             } else {
                 if (state == RegistrationState.Ok) {
@@ -340,6 +354,13 @@ class CansCenter : Cans {
             message: String
         ) {
             Log.i("[$TAG: onAccount]", "Registration state is $state: $message")
+            // The unregister [removeAccount] started has ended: now remove the account. Here, not
+            // only in accountListener, which is attached to one account (Account Settings) only.
+            if ((state == RegistrationState.Cleared || state == RegistrationState.Failed) &&
+                accountsPendingRemoval.contains(account)
+            ) {
+                finishAccountRemoval(account)
+            }
             if (state == RegistrationState.Ok || state == RegistrationState.Cleared) {
                 updateCurrentLoginTypeFromAccount()
             }
@@ -939,39 +960,27 @@ class CansCenter : Cans {
         core.setUserAgent(userAgent, sdkUserAgent)
     }
 
-    private fun deleteAccount(account: Account) {
+    /**
+     * Removes an account from the Core for good: its auth info, the account and its proxy config.
+     * Runs once [removeAccount]'s unregister has ended (or timed out). The auth info is removed
+     * only now: without it the unregister can't answer the server's 401 challenge, so the server
+     * would keep the registration and go on sending calls and pushes to this device.
+     * Safe to call twice (the core and the account listener can both get the Cleared).
+     */
+    private fun finishAccountRemoval(account: Account) {
+        accountsPendingRemoval.remove(account)
+        if (!core.accountList.contains(account)) return
+
         val authInfo = account.findAuthInfo()
         if (authInfo != null) {
-            Log.i("[Account Settings] Found auth info $authInfo", " removing it.")
             core.removeAuthInfo(authInfo)
         } else {
-            Log.w("[Account Settings]", "Couldn't find matching auth info...")
-        }
-
-        core.removeAccount(account)
-        Log.i("[Account Removal]", "Removed account: ${account.params.identityAddress?.asString()}")
-    }
-
-    override fun removeAccount(index: Int) {
-        if (index < 0 || index >= core.accountList.size) return
-
-        val account = core.accountList[index]
-        accountToDelete = account
-
-        clearAccountTokens(account)
-
-        val authInfo = account.findAuthInfo()
-        if (authInfo != null) {
-            core.removeAuthInfo(authInfo)
+            Log.w("[Account Removal]", "Couldn't find matching auth info...")
         }
 
         val associatedProxy = core.proxyConfigList.find {
             it.identityAddress?.asStringUriOnly() == account.params.identityAddress?.asStringUriOnly()
         }
-
-        val params = account.params.clone()
-        params.isRegisterEnabled = false
-        account.params = params
 
         core.removeAccount(account)
 
@@ -983,7 +992,49 @@ class CansCenter : Cans {
             core.defaultAccount = core.accountList[0]
         }
 
+        Log.i("[Account Removal]", "Removed account: ${account.params.identityAddress?.asString()}")
         core.refreshRegisters()
+    }
+
+    /**
+     * Signs an account out: unregisters it from the server first (`REGISTER` with `Expires: 0`),
+     * then removes it ([finishAccountRemoval]) once the unregister has ended, so the server stops
+     * routing calls and pushes to this device. Until then the account is still in
+     * `core.accountList` (with register disabled); it leaves the list on Cleared / Failed, or after
+     * [ACCOUNT_UNREGISTER_TIMEOUT_MS]. An account that isn't registered is removed at once.
+     */
+    override fun removeAccount(index: Int) {
+        if (index < 0 || index >= core.accountList.size) return
+
+        val account = core.accountList[index]
+        accountToDelete = account
+
+        clearAccountTokens(account)
+
+        val state = account.state
+        val isRegistered = account.params.isRegisterEnabled &&
+            (state == RegistrationState.Ok || state == RegistrationState.Progress ||
+                state == RegistrationState.Refreshing)
+        if (!isRegistered) {
+            Log.i("[Account Removal]", "Not registered ($state), removing at once")
+            finishAccountRemoval(account)
+            return
+        }
+
+        if (!accountsPendingRemoval.add(account)) return
+
+        Log.i("[Account Removal]", "Unregistering ${account.params.identityAddress?.asString()} before removal")
+        val params = account.params.clone()
+        params.isRegisterEnabled = false
+        account.params = params
+
+        sdkScope.launch {
+            delay(ACCOUNT_UNREGISTER_TIMEOUT_MS)
+            if (accountsPendingRemoval.contains(account)) {
+                Log.w("[Account Removal]", "No unregister result after ${ACCOUNT_UNREGISTER_TIMEOUT_MS} ms, removing anyway")
+                finishAccountRemoval(account)
+            }
+        }
     }
 
     override fun removeAccountAll() {
@@ -1026,6 +1077,7 @@ class CansCenter : Cans {
 
         core.defaultAccount = null
         accountToDelete = null
+        accountsPendingRemoval.clear()
         proxyConfigToCheck = null
 
         core.refreshRegisters()
