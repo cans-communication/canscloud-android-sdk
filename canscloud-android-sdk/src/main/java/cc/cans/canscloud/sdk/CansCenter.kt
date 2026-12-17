@@ -105,12 +105,9 @@ class CansCenter : Cans {
     companion object {
         const val DEFAULT_FILE_TRANSFER_SERVER = "https://files.linphone.org/http-file-transfer-server/hft.php"
 
-        /**
-         * How long [removeAccount] waits for the server to confirm the unregister before it removes
-         * the account anyway (offline, server not answering). Covers a REGISTER still in flight
-         * (seen taking 3 s on SIT) plus the unregister. Kept under CANSCall's own 10 s wait.
-         */
+        /** Max wait for unregister confirmation before [removeAccount] removes anyway. */
         private const val ACCOUNT_UNREGISTER_TIMEOUT_MS = 8000L
+        private const val ACCOUNT_UNREGISTER_GRACE_MS = 3000L
     }
 
     override lateinit var core: Core
@@ -362,7 +359,12 @@ class CansCenter : Cans {
                     finishAccountRemoval(account)
                 } else if (state == RegistrationState.Ok) {
                     // The REGISTER that was in flight when removeAccount ran has ended: unregister now.
-                    unregisterForRemoval(account)
+                    // Posted out of this callback: setting Account.params from inside a Core
+                    // listener, right after registration, can SIGSEGV in Core::setSpecs.
+                    // Dispatchers.Main (not sdkScope's Main.immediate) so it really runs later.
+                    sdkScope.launch(Dispatchers.Main) {
+                        if (accountsPendingRemoval.contains(account)) unregisterForRemoval(account)
+                    }
                 }
             }
             if (state == RegistrationState.Ok || state == RegistrationState.Cleared) {
@@ -964,13 +966,7 @@ class CansCenter : Cans {
         core.setUserAgent(userAgent, sdkUserAgent)
     }
 
-    /**
-     * Removes an account from the Core for good: its auth info, the account and its proxy config.
-     * Runs once [removeAccount]'s unregister has ended (or timed out). The auth info is removed
-     * only now: without it the unregister can't answer the server's 401 challenge, so the server
-     * would keep the registration and go on sending calls and pushes to this device.
-     * Safe to call twice (the core and the account listener can both get the Cleared).
-     */
+    /** Final account removal after unregister; auth info removed last so unregister can pass 401. Idempotent. */
     private fun finishAccountRemoval(account: Account) {
         accountsPendingRemoval.remove(account)
         if (!core.accountList.contains(account)) return
@@ -1000,13 +996,7 @@ class CansCenter : Cans {
         core.refreshRegisters()
     }
 
-    /**
-     * Signs an account out: unregisters it from the server first (`REGISTER` with `Expires: 0`),
-     * then removes it ([finishAccountRemoval]) once the unregister has ended, so the server stops
-     * routing calls and pushes to this device. Until then the account is still in
-     * `core.accountList` (with register disabled); it leaves the list on Cleared / Failed, or after
-     * [ACCOUNT_UNREGISTER_TIMEOUT_MS]. An account that isn't registered is removed at once.
-     */
+    /** Unregisters, then removes the account ([finishAccountRemoval]) on Cleared/Failed or timeout; unregistered ones go at once. */
     override fun removeAccount(index: Int) {
         if (index < 0 || index >= core.accountList.size) return
 
@@ -1036,10 +1026,16 @@ class CansCenter : Cans {
 
         sdkScope.launch {
             delay(ACCOUNT_UNREGISTER_TIMEOUT_MS)
-            if (accountsPendingRemoval.contains(account)) {
-                Log.w("[Account Removal]", "No unregister result after ${ACCOUNT_UNREGISTER_TIMEOUT_MS} ms, removing anyway")
-                finishAccountRemoval(account)
+            if (!accountsPendingRemoval.contains(account)) return@launch
+            if (account.params.isRegisterEnabled) {
+                // Send the missing unregister now; keep auth info until it can answer the server's challenge.
+                Log.w("[Account Removal]", "Still registering after ${ACCOUNT_UNREGISTER_TIMEOUT_MS} ms, unregistering before removal")
+                unregisterForRemoval(account)
+                delay(ACCOUNT_UNREGISTER_GRACE_MS)
+                if (!accountsPendingRemoval.contains(account)) return@launch
             }
+            Log.w("[Account Removal]", "No unregister result, removing anyway")
+            finishAccountRemoval(account)
         }
     }
 
