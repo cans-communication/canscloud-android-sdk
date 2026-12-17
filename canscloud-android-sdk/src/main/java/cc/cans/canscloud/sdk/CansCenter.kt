@@ -107,9 +107,10 @@ class CansCenter : Cans {
 
         /**
          * How long [removeAccount] waits for the server to confirm the unregister before it removes
-         * the account anyway (offline, server not answering). Kept under CANSCall's own 5 s wait.
+         * the account anyway (offline, server not answering). Covers a REGISTER still in flight
+         * (seen taking 3 s on SIT) plus the unregister. Kept under CANSCall's own 10 s wait.
          */
-        private const val ACCOUNT_UNREGISTER_TIMEOUT_MS = 4000L
+        private const val ACCOUNT_UNREGISTER_TIMEOUT_MS = 8000L
     }
 
     override lateinit var core: Core
@@ -356,10 +357,13 @@ class CansCenter : Cans {
             Log.i("[$TAG: onAccount]", "Registration state is $state: $message")
             // The unregister [removeAccount] started has ended: now remove the account. Here, not
             // only in accountListener, which is attached to one account (Account Settings) only.
-            if ((state == RegistrationState.Cleared || state == RegistrationState.Failed) &&
-                accountsPendingRemoval.contains(account)
-            ) {
-                finishAccountRemoval(account)
+            if (accountsPendingRemoval.contains(account)) {
+                if (state == RegistrationState.Cleared || state == RegistrationState.Failed) {
+                    finishAccountRemoval(account)
+                } else if (state == RegistrationState.Ok) {
+                    // The REGISTER that was in flight when removeAccount ran has ended: unregister now.
+                    unregisterForRemoval(account)
+                }
             }
             if (state == RegistrationState.Ok || state == RegistrationState.Cleared) {
                 updateCurrentLoginTypeFromAccount()
@@ -1012,10 +1016,8 @@ class CansCenter : Cans {
         clearAccountTokens(account)
 
         val state = account.state
-        val isRegistered = account.params.isRegisterEnabled &&
-            (state == RegistrationState.Ok || state == RegistrationState.Progress ||
-                state == RegistrationState.Refreshing)
-        if (!isRegistered) {
+        val isRegistering = state == RegistrationState.Progress || state == RegistrationState.Refreshing
+        if (!account.params.isRegisterEnabled || (state != RegistrationState.Ok && !isRegistering)) {
             Log.i("[Account Removal]", "Not registered ($state), removing at once")
             finishAccountRemoval(account)
             return
@@ -1023,10 +1025,14 @@ class CansCenter : Cans {
 
         if (!accountsPendingRemoval.add(account)) return
 
-        Log.i("[Account Removal]", "Unregistering ${account.params.identityAddress?.asString()} before removal")
-        val params = account.params.clone()
-        params.isRegisterEnabled = false
-        account.params = params
+        if (isRegistering) {
+            // Disabling register while a REGISTER is in flight doesn't stop it, and no unregister
+            // follows: the account ends up Ok and the server keeps it (seen on SIT). Wait for that
+            // REGISTER to end; coreListenerStub unregisters on Ok, or removes on Failed.
+            Log.i("[Account Removal]", "${account.params.identityAddress?.asString()} is $state, unregistering once it ends")
+        } else {
+            unregisterForRemoval(account)
+        }
 
         sdkScope.launch {
             delay(ACCOUNT_UNREGISTER_TIMEOUT_MS)
@@ -1035,6 +1041,15 @@ class CansCenter : Cans {
                 finishAccountRemoval(account)
             }
         }
+    }
+
+    /** Disables register on an account [removeAccount] is removing, which sends the unregister. */
+    private fun unregisterForRemoval(account: Account) {
+        if (!account.params.isRegisterEnabled) return
+        Log.i("[Account Removal]", "Unregistering ${account.params.identityAddress?.asString()} before removal")
+        val params = account.params.clone()
+        params.isRegisterEnabled = false
+        account.params = params
     }
 
     override fun removeAccountAll() {
