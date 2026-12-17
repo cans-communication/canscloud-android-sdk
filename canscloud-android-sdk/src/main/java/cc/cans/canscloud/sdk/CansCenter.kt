@@ -399,10 +399,11 @@ class CansCenter : Cans {
             // Gating on defaultAccount mirrors the iOS guard: a FAIL from a
             // non-default account being deregistered must not overwrite the badge
             // while the default account is still OK.
-            if (accountsPendingRemoval.contains(account)) {
-                // Being removed: the host must not show it as registered (its in-flight REGISTER can
-                // still end Ok). The next default reports once finishAccountRemoval refreshes it.
-            } else if (account == core.defaultAccount) {
+            // Being removed: the host must not show it as registered (its in-flight REGISTER can
+            // still end Ok). The next default reports once finishAccountRemoval refreshes it.
+            if (accountsPendingRemoval.contains(account)) return
+
+            if (account == core.defaultAccount) {
                 // Progress/Refreshing map to PROGRESS instead of being dropped: an
                 // unreachable proxy takes ~32s to fail over UDP (SIP Timer F), and
                 // swallowing the transition left the badge on a stale "Registered"
