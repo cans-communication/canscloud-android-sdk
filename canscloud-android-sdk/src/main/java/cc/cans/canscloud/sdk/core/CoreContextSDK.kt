@@ -207,6 +207,12 @@ class CoreContextSDK(
             TelecomHelper.singletonHolder().destroy()
         }
 
+        // A removal still waiting for its unregister would otherwise come back on the next start.
+        try {
+            (cans as? cc.cans.canscloud.sdk.CansCenter)?.finishPendingAccountRemovals("Core stopping")
+        } catch (e: Exception) {
+            Log.e("[Context]", "Pending account removals: ${e.message}")
+        }
         cans.core.stop()
         cans.removeCansCallListener(listener)
         stopped = true

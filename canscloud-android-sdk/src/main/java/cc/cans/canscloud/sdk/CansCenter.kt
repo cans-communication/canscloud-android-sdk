@@ -310,6 +310,8 @@ class CansCenter : Cans {
      */
     private val accountsPendingRemoval = mutableSetOf<Account>()
 
+    private val accountsRetriedForRemoval = mutableSetOf<Account>()
+
     private var currentAudioRoute: AudioRoute = AudioRoute.EARPIECE_OR_HEADSET
 
     private var lastRemoteCameraOnState: Boolean? = null
@@ -322,8 +324,9 @@ class CansCenter : Cans {
         ) {
             Log.i("[$TAG: onRegistrationStateChanged]", "Registration state is $state: $message")
             if (state == RegistrationState.Cleared && account == accountToDelete) {
-                finishAccountRemoval(account)
-                registerAccountListeners.forEach { it.onRegistration(RegisterState.CLEARED) }
+                // finishAccountRemoval tells registerAccountListeners (CLEARED). Posted: no Core
+                // changes inside a Core callback.
+                postFinishAccountRemoval(account)
             } else {
                 if (state == RegistrationState.Ok) {
                     registerAccountListeners.forEach {
@@ -355,8 +358,25 @@ class CansCenter : Cans {
             // The unregister [removeAccount] started has ended: now remove the account. Here, not
             // only in accountListener, which is attached to one account (Account Settings) only.
             if (accountsPendingRemoval.contains(account)) {
-                if (state == RegistrationState.Cleared || state == RegistrationState.Failed) {
-                    finishAccountRemoval(account)
+                if (state == RegistrationState.Failed && account.params.isRegisterEnabled &&
+                    !accountsRetriedForRemoval.contains(account)
+                ) {
+                    // The REGISTER (or refresh) in flight at removeAccount failed, so no unregister
+                    // went out, yet the server may still hold the binding from an earlier Ok or a
+                    // 200 OK that was lost. Send one more REGISTER: Ok then unregisters (below);
+                    // another Failed removes. The timeout in removeAccount still bounds it.
+                    Log.w("[Account Removal]", "${account.params.identityAddress?.asString()} failed while registering, retrying once to unregister")
+                    sdkScope.launch(Dispatchers.Main) {
+                        try {
+                            if (accountsPendingRemoval.contains(account) && accountsRetriedForRemoval.add(account)) {
+                                account.refreshRegister()
+                            }
+                        } catch (e: Exception) {
+                            Log.e("[Account Removal]", "Retry register failed: ${e.message}")
+                        }
+                    }
+                } else if (state == RegistrationState.Cleared || state == RegistrationState.Failed) {
+                    postFinishAccountRemoval(account)
                 } else if (state == RegistrationState.Ok) {
                     // The REGISTER that was in flight when removeAccount ran has ended: unregister now.
                     // Posted out of this callback: setting Account.params from inside a Core
@@ -379,7 +399,10 @@ class CansCenter : Cans {
             // Gating on defaultAccount mirrors the iOS guard: a FAIL from a
             // non-default account being deregistered must not overwrite the badge
             // while the default account is still OK.
-            if (account == core.defaultAccount) {
+            if (accountsPendingRemoval.contains(account)) {
+                // Being removed: the host must not show it as registered (its in-flight REGISTER can
+                // still end Ok). The next default reports once finishAccountRemoval refreshes it.
+            } else if (account == core.defaultAccount) {
                 // Progress/Refreshing map to PROGRESS instead of being dropped: an
                 // unreachable proxy takes ~32s to fail over UDP (SIP Timer F), and
                 // swallowing the transition left the badge on a stale "Registered"
@@ -966,34 +989,71 @@ class CansCenter : Cans {
         core.setUserAgent(userAgent, sdkUserAgent)
     }
 
-    /** Final account removal after unregister; auth info removed last so unregister can pass 401. Idempotent. */
+    /** [finishAccountRemoval] posted out of a Core callback: the Core isn't changed from inside one. */
+    private fun postFinishAccountRemoval(account: Account) {
+        sdkScope.launch(Dispatchers.Main) { finishAccountRemoval(account) }
+    }
+
+    /** Final account removal after unregister; auth info removed last so unregister can pass 401. Idempotent. Main thread, never inside a Core callback. */
     private fun finishAccountRemoval(account: Account) {
         accountsPendingRemoval.remove(account)
-        if (!core.accountList.contains(account)) return
+        accountsRetriedForRemoval.remove(account)
+        try {
+            if (!core.accountList.contains(account)) return
 
-        val authInfo = account.findAuthInfo()
-        if (authInfo != null) {
-            core.removeAuthInfo(authInfo)
-        } else {
-            Log.w("[Account Removal]", "Couldn't find matching auth info...")
+            // The same identity signed in again while this one was being removed: its auth info
+            // (matched by username/domain) and proxy config (matched by identity) would be the
+            // new account's. Remove only this account then.
+            val identity = account.params.identityAddress?.asStringUriOnly()
+            val identityInUse = identity != null && core.accountList.any {
+                it != account && it.params.identityAddress?.asStringUriOnly() == identity
+            }
+
+            val authInfo = if (identityInUse) null else account.findAuthInfo()
+            val associatedProxy = if (identityInUse) null else core.proxyConfigList.find {
+                it.identityAddress?.asStringUriOnly() == identity
+            }
+
+            if (identityInUse) {
+                Log.w("[Account Removal]", "$identity is signed in again, keeping its auth info and proxy config")
+            } else if (authInfo != null) {
+                core.removeAuthInfo(authInfo)
+            } else {
+                Log.w("[Account Removal]", "Couldn't find matching auth info...")
+            }
+
+            core.removeAccount(account)
+
+            if (associatedProxy != null && core.proxyConfigList.contains(associatedProxy)) {
+                core.removeProxyConfig(associatedProxy)
+            }
+
+            if (core.defaultAccount == null && core.accountList.isNotEmpty()) {
+                core.defaultAccount = core.accountList[0]
+            }
+
+            Log.i("[Account Removal]", "Removed account: ${account.params.identityAddress?.asString()}")
+            core.refreshRegisters()
+        } catch (e: Exception) {
+            Log.e("[Account Removal]", "Error removing account: ${e.message}")
+        } finally {
+            // Once per removal, however it ended (Cleared, Failed, timeout, not registered).
+            if (account == accountToDelete) {
+                accountToDelete = null
+                registerAccountListeners.forEach { it.onRegistration(RegisterState.CLEARED) }
+            }
         }
+    }
 
-        val associatedProxy = core.proxyConfigList.find {
-            it.identityAddress?.asStringUriOnly() == account.params.identityAddress?.asStringUriOnly()
-        }
-
-        core.removeAccount(account)
-
-        if (associatedProxy != null && core.proxyConfigList.contains(associatedProxy)) {
-            core.removeProxyConfig(associatedProxy)
-        }
-
-        if (core.defaultAccount == null && core.accountList.isNotEmpty()) {
-            core.defaultAccount = core.accountList[0]
-        }
-
-        Log.i("[Account Removal]", "Removed account: ${account.params.identityAddress?.asString()}")
-        core.refreshRegisters()
+    /**
+     * Removes every pending removal now, before the Core stops ([CoreContextSDK.stop],
+     * [configureChatSettings]). Otherwise the account stays saved in the config with register off
+     * and comes back after the restart, and the Account objects held here no longer match.
+     */
+    internal fun finishPendingAccountRemovals(reason: String) {
+        if (accountsPendingRemoval.isEmpty()) return
+        Log.w("[Account Removal]", "$reason: removing ${accountsPendingRemoval.size} pending account(s) now")
+        accountsPendingRemoval.toList().forEach { finishAccountRemoval(it) }
     }
 
     /** Unregisters, then removes the account ([finishAccountRemoval]) on Cleared/Failed or timeout; unregistered ones go at once. */
@@ -1025,17 +1085,24 @@ class CansCenter : Cans {
         }
 
         sdkScope.launch {
-            delay(ACCOUNT_UNREGISTER_TIMEOUT_MS)
-            if (!accountsPendingRemoval.contains(account)) return@launch
-            if (account.params.isRegisterEnabled) {
-                // Send the missing unregister now; keep auth info until it can answer the server's challenge.
-                Log.w("[Account Removal]", "Still registering after ${ACCOUNT_UNREGISTER_TIMEOUT_MS} ms, unregistering before removal")
-                unregisterForRemoval(account)
-                delay(ACCOUNT_UNREGISTER_GRACE_MS)
+            try {
+                delay(ACCOUNT_UNREGISTER_TIMEOUT_MS)
                 if (!accountsPendingRemoval.contains(account)) return@launch
+                if (account.params.isRegisterEnabled) {
+                    // Send the missing unregister now; keep auth info until it can answer the server's challenge.
+                    Log.w("[Account Removal]", "Still registering after ${ACCOUNT_UNREGISTER_TIMEOUT_MS} ms, unregistering before removal")
+                    unregisterForRemoval(account)
+                    delay(ACCOUNT_UNREGISTER_GRACE_MS)
+                    if (!accountsPendingRemoval.contains(account)) return@launch
+                }
+                Log.w("[Account Removal]", "No unregister result, removing anyway")
+                finishAccountRemoval(account)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // The Core may be stopped or destroyed by now; never let this reach the host.
+                Log.e("[Account Removal]", "Timeout removal failed: ${e.message}")
             }
-            Log.w("[Account Removal]", "No unregister result, removing anyway")
-            finishAccountRemoval(account)
         }
     }
 
@@ -1089,6 +1156,7 @@ class CansCenter : Cans {
         core.defaultAccount = null
         accountToDelete = null
         accountsPendingRemoval.clear()
+        accountsRetriedForRemoval.clear()
         proxyConfigToCheck = null
 
         core.refreshRegisters()
@@ -2351,6 +2419,10 @@ class CansCenter : Cans {
                 ) {
                     return@withLock
                 }
+
+                // Before the snapshot and the stop: a pending removal would otherwise survive the
+                // restart (account saved with register off) and come back.
+                finishPendingAccountRemovals("Core restart for chat database")
 
                 val previousProxyList = core.proxyConfigList.toList()
                 val previousAuthList = core.authInfoList.toList()
