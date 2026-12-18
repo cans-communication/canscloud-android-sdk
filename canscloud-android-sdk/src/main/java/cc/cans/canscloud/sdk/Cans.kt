@@ -115,6 +115,12 @@ interface Cans {
 
     fun removeAccountAll()
 
+    /**
+     * Removes the account at [index]. A registered account unregisters first and stays in
+     * `core.accountList` as the default (still receiving calls) for up to 11 s.
+     * Re-read accounts only after `CoreListener.onAccountRemoved` or CLEARED.
+     * Repeat calls while pending are ignored. Matches iOS `removeAccountAtIndex:`.
+     */
     fun removeAccount(index: Int)
 
     fun startCall(addressToCall: String)
